@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+IP 显示工具
+@author : Rush_Rabbit
+@date   : 2025年11月12日
+依赖：Python 3.8+  |  第三方：requests  |  标准库：其余
+功能：
+  1. 内网/外网地址实时刷新
+  2. 透明、置底、点击穿透、可拖动（配置）
+  3. 右下角百分比边距，任意分辨率自适应
+  4. 字体、颜色、刷新间隔等全部 XML 可配置
+  5. 打包单文件后生成 IPDisplay.config，双击即用
+"""
+
+import os
+import sys
+import socket
+import requests
+import tkinter as tk
+from threading import Thread
+import platform
+import ctypes
+import xml.etree.ElementTree as ET
+
+# -------------------- 路径 --------------------
+# 打包后 exe 所在目录；脚本运行时为脚本目录
+BASE_DIR = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(__file__)
+CONFIG_FILE = os.path.join(BASE_DIR, 'IPDisplay.config')
+
+# -------------------- XML 配置读写 --------------------
+def load_cfg():
+    """第一次运行生成 XML 配置；后续读取；节点缺失时用默认值"""
+    if not os.path.exists(CONFIG_FILE):
+        os.makedirs(BASE_DIR, exist_ok=True)
+        # 带注释的模板，用户可改
+        tpl = """<?xml version="1.0" encoding="utf-8"?>
+<!-- IP 悬浮窗配置，改动后重启程序生效 -->
+<configuration>
+  <window>
+    <alpha>0.85</alpha>          <!-- 透明度 0-1 -->
+    <bg>#000001</bg>              <!-- 透明色 -->
+    <fg>lime</fg>                 <!-- 正常字体颜色 -->
+    <fail_fg>red</fail_fg>        <!-- 失败字体颜色 -->
+    <font>宋体,14,bold</font>     <!-- 字体：名称,大小,风格(bold|normal) -->
+    <padx>10</padx>               <!-- 左右内边距 -->
+    <pady>6</pady>                <!-- 上下内边距 -->
+    <refresh_inner_s>30</refresh_inner_s>   <!-- 内网刷新间隔(秒) -->
+    <refresh_outer_s>600</refresh_outer_s>  <!-- 外网刷新间隔(秒) -->
+    <click_through>true</click_through>    <!-- 鼠标穿透 -->
+    <draggable>false</draggable>           <!-- 允许拖动 -->
+    <margin_right_p>0.04</margin_right_p>  <!-- 距右留白 4% 屏幕宽 -->
+    <margin_bottom_p>0.05</margin_bottom_p><!-- 距下留白 5% 屏幕高 -->
+  </window>
+
+  <!-- 外网接口，按顺序尝试 -->
+  <apis>
+    <url>https://checkip.amazonaws.com</url>
+    <url>https://api.ipify.org</url>
+    <url>https://ipv4.jsonip.com</url>
+  </apis>
+
+  <net>
+    <timeout>3</timeout>          <!-- 单个接口超时(秒) -->
+  </net>
+</configuration>"""
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            f.write(tpl)
+
+    tree = ET.parse(CONFIG_FILE)
+    root = tree.getroot()
+
+    # 小工具：获取节点文本，带默认值
+    def text(xpath, default=None):
+        el = root.find(xpath)
+        return el.text if el is not None else default
+
+    def to_bool(x):
+        return x.lower() in ('true', '1', 'yes')
+
+    # 字体解析：名称, 大小, 风格(bold|normal)
+    font_txt = text('window/font', '宋体,14,bold')
+    font_parts = [x.strip() for x in font_txt.split(',')]
+    font_name, font_size, font_style = font_parts[0], int(font_parts[1]), font_parts[2]
+
+    cfg = {
+        'window': {
+            'alpha': float(text('window/alpha', 0.85)),
+            'bg': text('window/bg', '#000001'),
+            'fg': text('window/fg', 'lime'),
+            'fail_fg': text('window/fail_fg', 'red'),
+            'font': (font_name, font_size, font_style),
+            'padx': int(text('window/padx', 10)),
+            'pady': int(text('window/pady', 6)),
+            'refresh_inner_s': int(text('window/refresh_inner_s', 30)),
+            'refresh_outer_s': int(text('window/refresh_outer_s', 600)),
+            'click_through': to_bool(text('window/click_through', 'true')),
+            'draggable': to_bool(text('window/draggable', 'false')),
+            'margin_right_p': float(text('window/margin_right_p', 0.04)),
+            'margin_bottom_p': float(text('window/margin_bottom_p', 0.05)),
+        },
+        'apis': [url.text for url in root.findall('apis/url')] or [
+            'https://checkip.amazonaws.com',
+            'https://api.ipify.org',
+            'https://ipv4.jsonip.com'
+        ],
+        'timeout': int(text('net/timeout', 3))
+    }
+    return cfg
+
+
+CFG = load_cfg()
+
+# -------------------- 网络查询 --------------------
+def get_inner_ip():
+    """获取本机内网 IPv4"""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        try:
+            s.connect(('8.8.8.8', 80))
+            return s.getsockname()[0]
+        except Exception:
+            return None
+
+
+def get_outer_ip():
+    """依次调用外网 API，返回第一个成功 IP"""
+    for url in CFG['apis']:
+        try:
+            resp = requests.get(url, timeout=CFG['timeout']).text.strip()
+            if resp:
+                return resp
+        except Exception:
+            continue
+    return None
+
+
+# -------------------- GUI 悬浮窗 --------------------
+class IPWindow(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        # 高 DPI 感知（必须在任何窗口操作前）
+        if platform.system() == 'Windows':
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            self.tk.call('tk', 'scaling', 1.0)
+
+        self.cfg = CFG['window']
+        self.overrideredirect(True)                       # 无边框
+        self.wm_attributes('-transparentcolor', self.cfg['bg'])  # 透明色
+        self.config(bg=self.cfg['bg'])
+
+        # 主框架
+        self.frame = tk.Frame(self, bg=self.cfg['bg'])
+        self.frame.pack(fill='both', expand=True)
+
+        # 标签：使用配置文件字体（宋体 14 加粗 默认）
+        self.label = tk.Label(
+            self.frame,
+            text='正在获取…',
+            fg=self.cfg['fg'],
+            bg=self.cfg['bg'],
+            font=self.cfg['font']
+        )
+        self.label.pack(padx=self.cfg['padx'], pady=self.cfg['pady'])
+
+        # 交互开关
+        if self.cfg['click_through']:
+            self._set_click_through()
+        if not self.cfg['draggable']:
+            self.bind('<Button-1>', lambda e: None)
+            self.bind('<B1-Motion>', lambda e: None)
+
+        # 定位 & 刷新
+        self._reposition()
+        self.refresh()
+        # 外网刷新计时
+        self.after(int(self.cfg['refresh_outer_s']) * 1000, self.refresh)
+
+    # ----------- 点击穿透 + 窗口置底 -----------
+    def _set_click_through(self):
+        if platform.system() != 'Windows':
+            return
+        GWL_EXSTYLE = -20
+        WS_EX_LAYERED = 0x00080000
+        WS_EX_TRANSPARENT = 0x00000020
+        HWND_BOTTOM = 1
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+
+        hwnd = ctypes.windll.user32.GetParent(self.winfo_id())
+        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        style |= WS_EX_LAYERED | WS_EX_TRANSPARENT
+        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        ctypes.windll.user32.SetWindowPos(
+            hwnd, HWND_BOTTOM,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        )
+
+    # ----------- 百分比右下角定位 -----------
+    def _reposition(self):
+        self.update_idletasks()
+        import ctypes
+        # 物理像素尺寸
+        screen_w = ctypes.windll.user32.GetSystemMetrics(0)
+        screen_h = ctypes.windll.user32.GetSystemMetrics(1)
+        task_h   = ctypes.windll.user32.GetSystemMetrics(2)  # 任务栏高度差
+
+        w = self.winfo_width()
+        h = self.winfo_height()
+        # 百分比边距 → 像素
+        mr = int(screen_w * self.cfg['margin_right_p'])
+        mb = int(screen_h * self.cfg['margin_bottom_p'])
+
+        x = screen_w - w - mr
+        y = screen_h - h - mb - task_h
+        self.geometry(f'+{x}+{y}')
+
+    # ----------- 定时刷新 IP -----------
+    def refresh(self):
+        def _update():
+            inner = get_inner_ip()
+            outer = get_outer_ip()
+            text = f'内网 {inner or "N/A"}\n外网 {outer or "N/A"}'
+            color = self.cfg['fg'] if (inner and outer) else self.cfg['fail_fg']
+            self.label.config(text=text, fg=color)
+        Thread(target=_update, daemon=True).start()
+        # 循环刷新
+        self.after(int(self.cfg['refresh_inner_s']) * 1000, self.refresh)
+
+
+# -------------------- 主入口 --------------------
+if __name__ == '__main__':
+    # 高 DPI 必须在 tk.Tk() 前
+    if platform.system() == 'Windows':
+        ctypes.windll.shcore.SetProcessDpiAwareness(2)
+    IPWindow().mainloop()
